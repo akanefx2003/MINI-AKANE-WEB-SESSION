@@ -234,7 +234,7 @@ function confirmCaption(entry) {
 *┣➋ Créé ton serveur*
 *┣➌ Après va sur ton serveur ┣et créé un fichier que tu ┣nommeras \`index.js\`, puis ┣colles-y ta session (bouton ┣ci-dessous)*
 *┣➍ Après enregistre et ┣démarre le serveur puis ┣patientez quelques minutes*
-*┣➎ En fin quand vous verrez bot connecter avec succès ça ┣veut dire que le ┣bot est déployer*
+*┣➎ En fin quand vous verrez ┣bot connecter avec succès ┣ça veut dire que le bot est ┣déployer*
 `
         : `*┣➊ Create a katabump account:* ${KATABUMP_LINK}
 *┣➋ Create your server*
