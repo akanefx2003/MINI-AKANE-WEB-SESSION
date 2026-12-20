@@ -1,0 +1,258 @@
+// index.js — mini-akane : site de jumelage WhatsApp.
+// Le visiteur associe son numéro (code de jumelage ou QR), le site génère sa session,
+// lui envoie sur WhatsApp un deploy.js prêt à l'emploi + le code de session, puis oublie tout.
+// Rien n'est hébergé ici : chacun déploie son bot sur son propre serveur.
+import express from 'express'
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
+import crypto from 'crypto'
+import { fileURLToPath } from 'url'
+import pino from 'pino'
+import QRCode from 'qrcode'
+
+// Fork Baileys v7 : https://github.com/itsliaaa/baileys (ESM). Import en namespace pour
+// tolérer les exports absents du README (Browsers, jidNormalizedUser...).
+import * as B from '@itsliaaa/baileys'
+const makeWASocket = B.makeWASocket || B.default
+const { useMultiFileAuthState, DisconnectReason, Browsers, jidNormalizedUser } = B
+
+// ── À ADAPTER ────────────────────────────────────────────────────────────────
+const PORT = process.env.PORT || 3000
+const REPOS = {                       // dépôt cloné par le deploy.js selon la langue choisie
+    fr: process.env.REPO_FR || 'https://github.com/akanefx2003/AKANE_MD.git',
+    en: process.env.REPO_EN || 'https://github.com/akanefx2003/AKANE_MD.git'
+}
+const LINKS = {
+    channel: 'https://whatsapp.com/channel/0029VbE3PI53WHTgnzuQ4Z2l',
+    youtube: 'https://youtube.com/@akanefx-j3k9o',
+    github:  'https://github.com/akanefx2003',
+    tuto:    process.env.TUTO_URL || ''
+}
+const MAX_PENDING = Number(process.env.MAX_PENDING || 8)   // jumelages simultanés (RAM)
+const PAIR_TTL_MS = 6 * 60 * 1000                            // le code expire après 6 min
+// ─────────────────────────────────────────────────────────────────────────────
+
+const here = (f) => new URL(f, import.meta.url)
+const TEMPLATE = fs.readFileSync(here('./deploy.template.js'), 'utf8')
+const CFG_MARK = '/*CFG*/{}/*END*/'
+const buildDeploy = (cfg) => TEMPLATE.replace(CFG_MARK, () => JSON.stringify(cfg, null, 2))
+
+const digits = (v) => String(v || '').replace(/\D/g, '')
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+function loadThemes() {
+    try {
+        return Object.entries(JSON.parse(fs.readFileSync(here('./themes.json'), 'utf-8')))
+            .filter(([, url]) => typeof url === 'string' && /^https?:\/\//.test(url.trim()))
+            .map(([name, url]) => ({ key: name, label: name, image: url.trim() }))
+    } catch (e) {
+        console.error('❌ themes.json illisible :', e.message)
+        return []
+    }
+}
+
+// Compteur de sessions générées (juste un nombre, aucun numéro conservé)
+const STATS_FILE = fileURLToPath(here('./stats.json'))
+let totalUsers = 0
+try { totalUsers = JSON.parse(fs.readFileSync(STATS_FILE, 'utf-8')).total || 0 } catch {}
+const saveStats = () => { try { fs.writeFileSync(STATS_FILE, JSON.stringify({ total: totalUsers })) } catch {} }
+
+// Anti-spam simple par IP : 6 demandes / 10 min
+const hits = new Map()
+function limited(ip) {
+    const now = Date.now()
+    const list = (hits.get(ip) || []).filter((t) => now - t < 10 * 60 * 1000)
+    list.push(now); hits.set(ip, list)
+    return list.length > 6
+}
+setInterval(() => { const now = Date.now(); for (const [ip, l] of hits) if (!l.some((t) => now - t < 600000)) hits.delete(ip) }, 600000).unref()
+
+// ── Jumelages en cours ───────────────────────────────────────────────────────
+const pending = new Map() // number -> entry
+const activeCount = () => [...pending.values()].filter((e) => !e.closed).length
+
+function shutdown(entry) {
+    entry.closed = true
+    clearTimeout(entry.timer)
+    try { entry.sock?.ev.removeAllListeners('connection.update') } catch {}
+    try { entry.sock?.end(undefined) } catch {}   // on ferme la socket SANS logout : la session reste valable
+    setTimeout(() => fs.rm(entry.dir, { recursive: true, force: true }, () => {}), 5000).unref()
+    setTimeout(() => { if (pending.get(entry.number) === entry) pending.delete(entry.number) }, 5 * 60 * 1000).unref()
+}
+
+function fail(entry, message) {
+    if (entry.status === 'exported') return
+    entry.status = 'error'
+    entry.error = message
+    shutdown(entry)
+}
+
+async function connect(entry) {
+    if (entry.closed) return
+    const { state, saveCreds } = await useMultiFileAuthState(entry.dir)
+    if (entry.closed) return
+
+    // On ne passe PAS "version" : le fork embarque la sienne (celle de l'amont peut ne pas lui correspondre)
+    const config = {
+        auth: state,
+        logger: pino({ level: 'silent' }),
+        printQRInTerminal: false,
+        markOnlineOnConnect: false,
+        syncFullHistory: false
+    }
+    if (Browsers?.ubuntu) config.browser = Browsers.ubuntu('Chrome')
+
+    const sock = makeWASocket(config)
+    entry.sock = sock
+    let asked = false
+    sock.ev.on('creds.update', saveCreds)
+
+    sock.ev.on('connection.update', async (u) => {
+        if (entry.closed || entry.sock !== sock) return
+        const { connection, lastDisconnect, qr } = u
+
+        // WhatsApp émet le "qr" quand la socket est prête à jumeler : c'est LE bon moment pour demander le code
+        if (qr) {
+            if (entry.method === 'qr') {
+                try { entry.qr = await QRCode.toDataURL(qr, { margin: 1, width: 320 }); entry.status = 'ready' } catch {}
+            } else if (!asked && !sock.authState.creds.registered) {
+                asked = true
+                await sleep(1500)
+                if (entry.closed || entry.sock !== sock) return
+                try {
+                    entry.code = await sock.requestPairingCode(entry.number)
+                    entry.status = 'ready'
+                } catch (e) {
+                    console.error('❌ requestPairingCode :', e?.message)
+                    fail(entry, 'WhatsApp a refusé la demande de code. Vérifie le numéro (format international) puis réessaie.')
+                }
+            }
+        }
+
+        if (connection === 'open') return deliver(entry, sock)
+
+        if (connection === 'close') {
+            const code = lastDisconnect?.error?.output?.statusCode
+            if (code === DisconnectReason.loggedOut) return fail(entry, 'WhatsApp a refusé la connexion. Recommence.')
+            if (entry.delivering) return
+            if (++entry.retries > 6) return fail(entry, 'Connexion à WhatsApp impossible. Réessaie dans un instant.')
+            if (state.creds.registered) entry.status = 'exporting'   // jumelage réussi, WhatsApp relance la socket
+            setTimeout(() => connect(entry).catch((e) => fail(entry, e.message)), 1500)
+        }
+    })
+}
+
+async function deliver(entry, sock) {
+    if (entry.delivering) return
+    entry.delivering = true
+    entry.status = 'exporting'
+    try {
+        await sleep(3000) // laisse saveCreds écrire creds.json
+        const creds = fs.readFileSync(path.join(entry.dir, 'creds.json'), 'utf8')
+        const sessionId = 'AKANE~' + Buffer.from(creds).toString('base64')
+        const script = buildDeploy({
+            number: entry.number, prefix: entry.prefix, lang: entry.lang,
+            theme: entry.theme, themeImage: entry.themeImage, access: entry.access,
+            repo: REPOS[entry.lang], sessionId
+        })
+        const jid = jidNormalizedUser(sock.user.id)
+        const fr = entry.lang !== 'en'
+        await sock.sendMessage(jid, {
+            document: Buffer.from(script, 'utf8'),
+            mimetype: 'application/javascript',
+            fileName: 'deploy.js',
+            caption: fr
+                ? '🌸 *AKANE MD — ton script de déploiement*\n\n1. Télécharge ce fichier *deploy.js*\n2. Envoie-le sur ton serveur (Bot-Hosting, Katabump, Téo Héberg…)\n3. Choisis *deploy.js* comme fichier de démarrage, ou lance : node deploy.js\n\n⚠️ Il contient ta session : ne le partage jamais.'
+                : '🌸 *AKANE MD — your deploy script*\n\n1. Download this *deploy.js* file\n2. Upload it to your server (Bot-Hosting, Katabump, Téo Héberg…)\n3. Set *deploy.js* as the startup file, or run: node deploy.js\n\n⚠️ It contains your session: never share it.'
+        })
+        await sock.sendMessage(jid, { text: sessionId })   // copie de secours de la session
+        await sleep(2500)
+        entry.status = 'exported'
+        totalUsers++; saveStats()
+        shutdown(entry)
+    } catch (e) {
+        console.error('❌ envoi échoué :', e.message)   // jamais la session dans les logs
+        fail(entry, 'Jumelage réussi, mais l’envoi sur WhatsApp a échoué. Recommence.')
+    }
+}
+
+// ── API (mêmes routes que la page public/index.html) ─────────────────────────
+const app = express()
+app.use(express.json({ limit: '20kb' }))
+app.set('trust proxy', true)
+
+app.get('/api/themes', (req, res) => res.json({ themes: loadThemes() }))
+
+app.get('/api/stats', (req, res) => {
+    res.set('Cache-Control', 'no-store')
+    res.json({ connected: activeCount(), disconnected: 0, totalUsers, ...LINKS })
+})
+
+app.post('/api/account', (req, res) => res.json({ list: [] }))
+
+app.post('/api/pair', async (req, res) => {
+    const b = req.body || {}
+    const number = digits(b.number)
+    const prefix = b.prefix
+    const lang = b.lang === 'en' ? 'en' : 'fr'
+    const access = b.access === 'public' ? 'public' : 'private'
+    const method = b.method === 'qr' ? 'qr' : 'code'
+
+    if (number.length < 8 || number.length > 15) return res.json({ error: 'Numéro invalide (format international, sans + ni espaces)' })
+    if (typeof prefix !== 'string' || !prefix || prefix.length > 3 || /\s/.test(prefix)) return res.json({ error: 'Le préfixe doit faire 1 à 3 caractères, sans espace.' })
+    if (limited(req.ip)) return res.json({ error: 'Trop de demandes, réessaie dans quelques minutes.' })
+
+    const old = pending.get(number)
+    if (old && !old.closed) shutdown(old)
+    if (activeCount() >= MAX_PENDING) return res.json({ error: 'Le serveur est occupé, réessaie dans une minute.' })
+
+    const th = loadThemes().find((t) => t.key === b.theme)
+    const dir = path.join(os.tmpdir(), 'akane-pair', `${number}-${Date.now()}`)
+    fs.mkdirSync(dir, { recursive: true })
+
+    const entry = {
+        number, prefix, lang, access, method, dir,
+        theme: th?.key || '', themeImage: th?.image || '',
+        status: 'pending', code: null, qr: null, error: null,
+        retries: 0, closed: false, delivering: false, sock: null, timer: null
+    }
+    entry.timer = setTimeout(() => fail(entry, 'Le code a expiré. Recommence.'), PAIR_TTL_MS)
+    pending.set(number, entry)
+    connect(entry).catch((e) => { console.error('❌ connexion :', e.message); fail(entry, 'Impossible de joindre WhatsApp. Réessaie.') })
+
+    res.json({ ok: true, number, secret: crypto.randomBytes(12).toString('hex') })
+})
+
+app.get('/api/code/:number', (req, res) => {
+    res.set('Cache-Control', 'no-store')
+    const e = pending.get(digits(req.params.number))
+    if (!e) return res.json({ status: 'not_found' })
+    res.json({ status: e.status, code: e.code, qr: e.qr, method: e.method, error: e.error })
+})
+
+// Plus de bot hébergé ici : ces routes restent pour que la page ne plante pas
+app.post('/api/restart', (req, res) => res.json({ error: 'Ton bot tourne sur ton propre serveur : redémarre-le depuis ton panel.' }))
+app.post('/api/disconnect', (req, res) => {
+    const e = pending.get(digits(req.body?.number))
+    if (e && !e.closed) { e.status = 'error'; e.error = 'Annulé.'; shutdown(e) }
+    res.json({ ok: true })
+})
+
+app.post('/api/theme-suggestions', (req, res) => {
+    const name = String(req.body?.name || '').trim().slice(0, 60)
+    const source = String(req.body?.source || '').trim().slice(0, 60)
+    if (name.length < 2 || source.length < 2) return res.json({ error: 'Indique le nom du perso et le film ou l’anime.' })
+    try { fs.appendFileSync(fileURLToPath(here('./suggestions.txt')), `${new Date().toISOString()} | ${name} | ${source}\n`) } catch {}
+    res.json({ ok: true })
+})
+
+app.use(express.static(fileURLToPath(here('./public'))))
+
+app.get('/ping', (req, res) => res.send('pong'))
+app.get('/health', (req, res) => res.json({ status: 'ok', uptime: process.uptime(), pending: activeCount(), total: totalUsers }))
+
+process.on('unhandledRejection', (err) => console.error('⚠️ unhandledRejection :', err?.message || err))
+process.on('uncaughtException', (err) => console.error('⚠️ uncaughtException :', err?.message || err))
+
+app.listen(PORT, () => console.log('mini-akane -> http://localhost:' + PORT))

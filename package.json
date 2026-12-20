@@ -1,0 +1,19 @@
+{
+  "name": "mini-akane-session",
+  "version": "2.0.0",
+  "description": "Site de jumelage WhatsApp : génère la session et envoie deploy.js sur WhatsApp",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@itsliaaa/baileys": "latest",
+    "express": "^4.19.2",
+    "pino": "^9.5.0",
+    "qrcode": "^1.5.4"
+  }
+}
