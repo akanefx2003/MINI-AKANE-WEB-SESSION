@@ -238,7 +238,7 @@ function confirmCaption(entry) {
 `
         : `*┣➊ Create a katabump account:* ${KATABUMP_LINK}
 *┣➋ Create your server*
-*┣➌ Then go to your server and ┣create a file named \`index.js\`, ┣and paste your session in it ┣(button below)*
+*┣➌ Then go to your server ┣and create a file named \`index.js\`, and paste your session in it ┣(button below)*
 *┣➍ Save, start the server and ┣wait a few minutes*
 *┣➎ When you see "bot connected ┣successfully", ┣your bot is deployed*
 `
