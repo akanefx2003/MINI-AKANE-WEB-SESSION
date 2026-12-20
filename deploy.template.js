@@ -3,7 +3,7 @@
 // Le code de session est à usage unique et expire au bout d'une heure : ne le partage pas.
 const fs = require("fs"), path = require("path"), { execSync, spawnSync } = require("child_process");
 const CFG = /*CFG*/{}/*END*/;
-const BAILEYS = "0.3.17"; // version figée de @itsliaaa/baileys
+const BAILEYS = "0.3.19"; // version figée de @itsliaaa/baileys
 const DIR = path.join(__dirname, "bot"), run = (c) => execSync(c, { stdio: "inherit", cwd: DIR });
 const write = (f, d) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, d); };
 
