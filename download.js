@@ -61,13 +61,25 @@ export function downloadRoute(app, botKey, digits) {
             const args = ['--no-playlist', '--js-runtimes', 'node', '--max-filesize', '50M',
                 '-f', video ? 'best[ext=mp4][height<=480]/18/best[ext=mp4]' : 'bestaudio[ext=m4a]/bestaudio',
                 '-o', path.join(dir, 'media.%(ext)s'), '--print', 'after_move:title', '--no-simulate']
+            let cookies = []
             if (fs.existsSync(SECRET)) {
                 // copie par demande : le secret est en lecture seule et yt-dlp réécrit le fichier
                 const copy = path.join(dir, 'c.txt')
                 fs.copyFileSync(SECRET, copy)
-                args.push('--cookies', copy)
+                cookies = ['--cookies', copy]
             }
-            const { stdout } = await run(BIN, [...args, '--', url], { timeout: 120000 })
+            // YouTube refuse parfois un mode : avec cookies, puis sans, puis d'autres lecteurs
+            const tries = [cookies, [], ['--extractor-args', 'youtube:player_client=android_vr,tv']]
+            let stdout
+            for (const [i, extra] of tries.entries()) {
+                try {
+                    ;({ stdout } = await run(BIN, [...args, ...extra, '--', url], { timeout: 55000 }))
+                    break
+                } catch (e) {
+                    console.error(`download essai ${i + 1} :`, String(e.stderr || e.message).slice(-300))
+                    if (i === tries.length - 1) throw e
+                }
+            }
             const file = fs.readdirSync(dir).find((f) => f.startsWith('media.') && !f.endsWith('.part'))
             if (!file) throw new Error('aucun fichier (trop lourd ou introuvable)')
             res.set('X-Title', encodeURIComponent(stdout.trim().slice(0, 100)))
